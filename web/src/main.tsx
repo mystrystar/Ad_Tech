@@ -1,10 +1,25 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { get, PLANNER, type Approver } from './api';
+import { get, type Approver, type Step } from './api';
+import { Approvals } from './Approvals';
+import { BriefFlow } from './BriefFlow';
 import { Dashboard } from './Dashboard';
+import { KnowledgeBase } from './KnowledgeBase';
 import { NewBrief } from './NewBrief';
-import { ProposalPage } from './ProposalPage';
+import { InventoryCatalog } from './InventoryCatalog';
+import { AuthGate } from './AuthGate';
+import { supabase } from './supabase';
+import { WorkflowProgress } from './WorkflowProgress';
 import './styles.css';
+
+const NAV = [
+  { href: '#/inventory', path: '/inventory', label: '1. Check inventory' },
+  { href: '#/new', path: '/new', label: '2. New brief' },
+  { href: '#/build', path: '/build', label: '3. Build plan' },
+  { href: '#/approvals', path: '/approvals', label: '4. Approve' },
+  { href: '#/', path: '/', label: 'Overview' },
+  { href: '#/knowledge-base', path: '/knowledge-base', label: 'Knowledge base' },
+];
 
 function useHash() {
   const [hash, setHash] = useState(location.hash.slice(1) || '/');
@@ -18,33 +33,35 @@ function useHash() {
 
 function App() {
   const hash = useHash();
-  const [viewer, setViewer] = useState(PLANNER);
+  const authClient = supabase;
   const [approvers, setApprovers] = useState<Approver[]>([]);
   useEffect(() => { get<Approver[]>('/approvers').then(setApprovers).catch(() => setApprovers([])); }, []);
-  const proposalId = hash.match(/^\/p\/(.+)$/)?.[1];
+  const brief = hash.match(/^\/briefs\/([^/]+)(?:\/(\w+))?$/);
+  const flowStage = brief?.[2] ?? (brief ? 'brief' : '');
+  const activePath = flowStage === 'brief' ? '/new' : flowStage === 'inventory' ? '/inventory' : ['pricing','plan'].includes(flowStage) ? '/build' : flowStage ? '/approvals' : hash;
+  const topStage = ({ '/inventory': 1, '/new': 2, '/build': 3, '/approvals': 4 } as Record<string, number>)[hash];
 
   return (
-    <>
-      <header className="topbar">
+    <div className="shell">
+      <aside className="sidebar">
         <a className="brand" href="#/">Planner Copilot</a>
-        <nav>
-          <a href="#/">Dashboard</a>
-          <a href="#/new">New brief</a>
+          <nav aria-label="Main">
+          {NAV.map((item) => <a key={item.href} href={item.href} aria-current={activePath === item.path ? 'page' : undefined}>{item.label}</a>)}
+          {authClient && <button className="sidebar-signout" onClick={() => { void authClient.auth.signOut(); }}>Sign out</button>}
         </nav>
-        <label htmlFor="viewer">Viewing as
-          <select id="viewer" value={viewer} onChange={(e) => setViewer(e.target.value)}>
-            <option value={PLANNER}>Planner</option>
-            {approvers.map((a) => <option key={a.id} value={a.id}>{a.name}, {a.title}</option>)}
-          </select>
-        </label>
-      </header>
+      </aside>
       <main className="page">
-        {proposalId ? <ProposalPage key={proposalId} id={proposalId} viewer={viewer} approvers={approvers} />
+        {!brief && topStage && <WorkflowProgress active={topStage} />}
+        {brief ? <BriefFlow key={brief[1]} id={brief[1]} step={brief[2] as Step | undefined} approvers={approvers} />
+          : hash === '/inventory' ? <InventoryCatalog />
           : hash === '/new' ? <NewBrief />
-          : <Dashboard viewer={viewer} approvers={approvers} />}
+          : hash === '/build' ? <Dashboard mode="build" />
+          : hash === '/approvals' ? <Approvals />
+          : hash === '/knowledge-base' ? <KnowledgeBase />
+          : <Dashboard />}
       </main>
-    </>
+    </div>
   );
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(<AuthGate><App /></AuthGate>);

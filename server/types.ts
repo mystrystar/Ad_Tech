@@ -5,7 +5,7 @@ export type TargetMedium = Medium | 'both';
 export type SourceFormat = 'email' | 'pdf' | 'excel';
 
 // ---------- Mock data rows ----------
-export interface Channel { id: string; name: string; genre: string; medium: Medium; regions: string[] }
+export interface Channel { id: string; name: string; genre: string; medium: Medium; regions: string[]; liveFloorCpm?: number | null; liveReachThousands?: number; catalogStatus?: 'Blocked' | 'Check first' | 'Ready'; catalogReasons?: string[] }
 export interface BookedAdvertiser { advertiser: string; category: string }
 export interface InventoryRow {
   id: string; channelId: string; date: string; timeBand: TimeBand; break: string;
@@ -33,13 +33,12 @@ export interface RawBrief {
   genrePhrases: string[]; adLengthPhrases: string[];
   rateInstructionText: string | null; separationRuleText: string | null;
 }
-export interface Resolution { term: string; meaning: string }
+export type BriefField = 'budget' | 'dates' | 'nccs' | 'regions' | 'genres' | 'adLengths';
+export interface Resolution { term: string; meaning: string; field: BriefField }
 export interface GenreRequest { raw: string; genre: string; medium: Medium; sharePct: number }
 export interface LengthRequest { raw: string; seconds: number; sharePct: number }
 export interface BriefRecord {
   sourceFormat: SourceFormat;
-  parsedBy: 'agent' | 'fallback_rules';
-  parserNote: string | null;
   rawText: string;
   agency: string | null;
   client: string | null;
@@ -66,14 +65,17 @@ export interface BriefRecord {
 export interface EligibleChannel { channel: Channel; reachThousands: number }
 export interface InventoryRecord {
   free: InventoryRow[];
-  blocked: { rowId: string; channelId: string; reason: string }[];
+  blocked: { row: InventoryRow; advertiser: string; category: string }[];
   eligibleChannels: EligibleChannel[];
   excludedChannels: { channelId: string; name: string; reason: string }[];
   verified: 'no';
+  sampleData?: boolean;
 }
 
 // ---------- M3 ----------
-export type RateChoice = 'rate_card' | 'last_year' | 'manual';
+export type RateChoice = 'rate_card' | 'last_year' | 'limit_cap' | 'manual';
+export interface RateDecision { choice: RateChoice; rate?: number }
+export interface RateRecommendation { choice: RateChoice; rate: number; reason: string }
 export interface PriceOption {
   channelId: string; channelName: string; genre: string; medium: Medium; timeBand: TimeBand;
   rateUnit: 'per_10_sec' | 'per_impression';
@@ -81,6 +83,7 @@ export interface PriceOption {
   hasConflict: boolean; limitPct: number; discountPct: number; breach: boolean;
   discountIfLastYearPct: number | null; breachIfLastYear: boolean;
   freeUnits: number; reachThousands: number;
+  recommendation: RateRecommendation | null; decided: boolean;
 }
 export interface PricingRecord { options: PriceOption[]; unpriced: { channelId: string; timeBand: TimeBand }[] }
 
@@ -89,36 +92,39 @@ export interface PlanLine {
   id: string; channelId: string; channelName: string; genre: string; medium: Medium; timeBand: TimeBand;
   adLength: number; unitType: 'spots' | 'impressions'; units: number;
   rateUnit: 'per_10_sec' | 'per_impression'; cardRate: number; rate: number; rateSource: RateChoice;
-  amount: number; slotIds: string[];
+  amount: number; slotIds: string[]; startDate: string | null; endDate: string | null; adjustedFrom: number[];
 }
 export interface BudgetStatus { total: number; target: number; min: number; max: number; state: 'within' | 'under' | 'over' }
-export interface LengthCheck { medium: Medium; seconds: number; minSeconds: number; maxSeconds: number; ok: boolean }
+export type LengthDecision = 'adjust' | 'keep' | 'remove';
+export interface LengthCheck { medium: Medium; seconds: number; minSeconds: number; maxSeconds: number; ok: boolean; nearestSeconds: number }
 export interface PlanRecord { lines: PlanLine[]; budget: BudgetStatus; lengthChecks: LengthCheck[]; notes: string[] }
 
 // ---------- M5 ----------
-export type FlagType = 'unverified_inventory' | 'rate_conflict' | 'discount_breach' | 'ad_length_mismatch' | 'budget' | 'parser_fallback';
+export type FlagType = 'unverified_inventory' | 'rate_conflict' | 'discount_breach' | 'ad_length_mismatch' | 'budget';
 export type FlagStatus =
-  | 'info' | 'open' | 'decided' | 'acknowledged' | 'removed'
-  | 'pending_planner' | 'pending_second_approver' | 'approved' | 'refused';
+  | 'info' | 'open' | 'decided' | 'adjusted' | 'acknowledged' | 'removed'
+  | 'pending_planner' | 'pending_second_approver' | 'approved' | 'rejected';
 export interface Flag {
   key: string; type: FlagType; status: FlagStatus; blocking: boolean; message: string;
-  channelId?: string; timeBand?: TimeBand; rate?: number; cardRate?: number; lastYearRate?: number;
-  discountPct?: number; limitPct?: number; medium?: Medium; seconds?: number; secondApproverId?: string | null;
+  recommendation?: string; channelName?: string; channelId?: string; timeBand?: TimeBand; rate?: number; cardRate?: number; lastYearRate?: number;
+  discountPct?: number; limitPct?: number; medium?: Medium; seconds?: number; nearestSeconds?: number; secondApproverId?: string | null;
 }
 export interface DiscountApproval {
-  plannerDecision: 'approved' | 'refused'; secondApproverId: string | null;
-  secondDecision: 'approved' | 'refused' | null;
+  plannerDecision: 'approved'; secondApproverId: string;
+  secondDecision: 'approved' | 'rejected' | null;
 }
 export interface ProposalVersion { version: number; at: string; action: string; total: number; lineCount: number }
 export type ProposalStatus = 'awaiting_confirmation' | 'in_review' | 'accepted' | 'rejected';
+export type Step = 'brief' | 'inventory' | 'pricing' | 'plan' | 'review' | 'salesforce';
+export type StepState = 'not_started' | 'in_progress' | 'needs_attention' | 'done';
 export interface Proposal {
-  id: string; createdAt: string; updatedAt: string; status: ProposalStatus;
+  id: string; createdAt: string; updatedAt: string; status: ProposalStatus; currentStep: Step; planEdited: boolean;
   brief: BriefRecord;
-  rateDecisions: Record<string, RateChoice>;
-  lengthDecisions: Record<string, 'keep' | 'remove'>;
+  rateDecisions: Record<string, RateDecision>;
+  lengthDecisions: Record<string, LengthDecision>;
   discountApprovals: Record<string, DiscountApproval>;
   plan: PlanRecord | null;
-  inventorySummary: { freeCount: number; blockedCount: number; excludedChannels: InventoryRecord['excludedChannels'] } | null;
+  inventorySummary: { freeCount: number; blockedCount: number; excludedChannels: InventoryRecord['excludedChannels']; sampleData?: boolean } | null;
   flags: Flag[];
   versions: ProposalVersion[];
   rejectionReason: string | null;
@@ -126,6 +132,7 @@ export interface Proposal {
 }
 export interface ApprovalLogEntry {
   id: string; proposalId: string; flagKey: string; flagType: FlagType; flag: string;
+  channel: string | null; discountPct: number | null; limitPct: number | null;
   plannerDecision: string; secondApprover: string | null; status: string; updatedAt: string;
 }
 

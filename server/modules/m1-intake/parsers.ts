@@ -14,7 +14,8 @@ const parsePdf: Parser = async (input) => {
     const content = await (await document.getPage(n)).getTextContent();
     pages.push(content.items.map((item) => ('str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : '')).join(''));
   }
-  const text = pages.join('\n').trim();
+  // PDFs wrap lines mid-sentence, so rejoin any line that carries on in lower case or with a number.
+  const text = pages.join('\n').replace(/([^.:\n])[ \t]*\n[ \t]*(?=[a-z0-9])/g, '$1 ').trim();
   if (!text) throw new Error('This PDF has no readable text. Scanned PDFs are not supported yet.');
   return text;
 };

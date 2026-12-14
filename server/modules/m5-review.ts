@@ -1,64 +1,66 @@
 // M5: human gate. Holds the proposal, its flags and every planner decision. Nothing reaches M6 without acceptance.
 import { randomUUID } from 'node:crypto';
 import { mock, store } from '../data';
-import type { ApprovalLogEntry, BriefRecord, Flag, Medium, PlanLine, Proposal, TimeBand } from '../types';
+import type { ApprovalLogEntry, BriefRecord, Flag, LengthDecision, Medium, PlanLine, Proposal, RateChoice, Step, StepState, TimeBand } from '../types';
 import { budgetFields, deriveTargetMedium, missingFields } from './m1-intake';
-import { checkInventory } from './m2-inventory';
-import { discountPct, limitFor, priceInventory, rateKey } from './m3-pricing';
-import { assignSlots, budgetStatus, buildPlan, checkAdLengths, lengthKey, lineAmount, newLine } from './m4-plan';
+import { checkLiveInventory } from './m2-inventory';
+import { discountPct, formatRate, limitFor, priceInventory, rateKey } from './m3-pricing';
+import { assignSlots, budgetStatus, buildPlan, checkAdLengths, lengthKey, lineAmount } from './m4-plan';
 import { expandRegions } from './m0-knowledge';
 import { writeToSalesforce } from './m6-salesforce';
 
 export class ReviewError extends Error {}
 
 const now = () => new Date().toISOString();
+const STEPS: Step[] = ['brief', 'inventory', 'pricing', 'plan', 'review', 'salesforce'];
 
-export function createProposal(brief: BriefRecord): Proposal {
+export async function createProposal(brief: BriefRecord): Promise<Proposal> {
   const proposal: Proposal = {
-    id: `P-${randomUUID().slice(0, 8).toUpperCase()}`, createdAt: now(), updatedAt: now(), status: 'awaiting_confirmation',
+    id: `P-${randomUUID().slice(0, 8).toUpperCase()}`, createdAt: now(), updatedAt: now(), status: 'awaiting_confirmation', currentStep: 'brief', planEdited: false,
     brief, rateDecisions: {}, lengthDecisions: {}, discountApprovals: {}, plan: null, inventorySummary: null,
     flags: [], versions: [], rejectionReason: null, salesforceRecordId: null,
   };
-  store.saveProposal(proposal);
+  await store.saveProposal(proposal);
   return proposal;
 }
 
-function requireProposal(id: string): Proposal {
-  const proposal = store.proposal(id);
+async function requireProposal(id: string): Promise<Proposal> {
+  const proposal = await store.proposal(id);
   if (!proposal) throw new ReviewError('Proposal not found.');
   return proposal;
 }
-function requireInReview(id: string): Proposal {
-  const proposal = requireProposal(id);
+async function requireInReview(id: string): Promise<Proposal> {
+  const proposal = await requireProposal(id);
   if (proposal.status !== 'in_review') throw new ReviewError(`This proposal is ${proposal.status.replace(/_/g, ' ')} and can no longer be changed.`);
   return proposal;
 }
 
-const money = (value: number, unit: string) => (unit === 'per_impression' ? `₹${value} per impression` : `₹${value.toLocaleString('en-IN')} per 10 sec`);
+const mediumName = (medium: Medium) => (medium === 'ott' ? 'OTT' : 'linear');
 
 // Recalculates every flag from the current plan and decisions, so edits can never leave a stale flag behind.
-function computeFlags(proposal: Proposal): Flag[] {
+async function computeFlags(proposal: Proposal): Promise<Flag[]> {
   const { brief, plan } = proposal;
   if (!plan) return [];
   const flags: Flag[] = [{
     key: 'unverified', type: 'unverified_inventory', status: 'info', blocking: false,
-    message: 'All inventory is mock data and UNVERIFIED. Confirm availability before committing.',
+    message: 'Inventory data is unverified. Check before confirming with the agency.',
   }];
-  if (brief.parsedBy === 'fallback_rules') {
-    flags.push({ key: 'parser', type: 'parser_fallback', status: 'info', blocking: false, message: brief.parserNote ?? 'Parsed with basic text rules.' });
+  const inventory = await checkLiveInventory(brief);
+  const pricing = priceInventory(brief, inventory, proposal.rateDecisions);
+  for (const option of pricing.options) {
+    const channel = inventory.eligibleChannels.find((item) => item.channel.id === option.channelId)?.channel;
+    if (channel?.catalogStatus === 'Check first') flags.push({ key: `inventory|${option.channelId}`, type: 'unverified_inventory', status: 'info', blocking: false, channelName: channel.name, message: `${channel.name}: Check first. ${[...new Set(channel.catalogReasons ?? [])].join(' ')}` });
   }
-
-  const pricing = priceInventory(brief, checkInventory(brief), proposal.rateDecisions);
   const planned = new Set(plan.lines.map((line) => rateKey(line.channelId, line.timeBand)));
   for (const option of pricing.options) {
     const key = rateKey(option.channelId, option.timeBand);
     if (!option.hasConflict || !planned.has(key)) continue;
-    const decision = proposal.rateDecisions[key];
+    const decided = Boolean(proposal.rateDecisions[key]);
     flags.push({
-      key: `rate|${key}`, type: 'rate_conflict', status: decision ? 'decided' : 'open', blocking: !decision,
-      channelId: option.channelId, timeBand: option.timeBand, cardRate: option.cardRate, lastYearRate: option.lastYearRate!,
-      discountPct: option.discountIfLastYearPct!, limitPct: option.limitPct,
-      message: `${option.channelName} ${option.timeBand}: rate card ${money(option.cardRate, option.rateUnit)}, last year ${money(option.lastYearRate!, option.rateUnit)}.${option.breachIfLastYear ? ` Last year's rate is ${option.discountIfLastYearPct}% off, over the ${option.limitPct}% limit.` : ''}`,
+      key: `rate|${key}`, type: 'rate_conflict', status: decided ? 'decided' : 'open', blocking: !decided,
+      channelName: option.channelName, channelId: option.channelId, timeBand: option.timeBand, cardRate: option.cardRate, lastYearRate: option.lastYearRate!,
+      rate: option.chosenRate, discountPct: option.discountIfLastYearPct!, limitPct: option.limitPct, recommendation: option.recommendation!.reason,
+      message: `${option.channelName} ${option.timeBand}: rate card ${formatRate(option.cardRate, option.medium)}, last year ${formatRate(option.lastYearRate!, option.medium)}.`,
     });
   }
 
@@ -71,25 +73,26 @@ function computeFlags(proposal: Proposal): Flag[] {
     seen.add(key);
     const approval = proposal.discountApprovals[key];
     let status: Flag['status'] = 'pending_planner';
-    if (approval?.plannerDecision === 'refused' || approval?.secondDecision === 'refused') status = 'refused';
+    if (approval?.secondDecision === 'rejected') status = 'rejected';
     else if (approval?.secondDecision === 'approved') status = 'approved';
-    else if (approval?.plannerDecision === 'approved') status = 'pending_second_approver';
+    else if (approval) status = 'pending_second_approver';
     flags.push({
       key, type: 'discount_breach', status, blocking: status !== 'approved',
-      channelId: line.channelId, timeBand: line.timeBand, rate: line.rate, cardRate: line.cardRate, discountPct: discount, limitPct: limit,
+      channelName: line.channelName, channelId: line.channelId, timeBand: line.timeBand, rate: line.rate, cardRate: line.cardRate, discountPct: discount, limitPct: limit,
       secondApproverId: approval?.secondApproverId ?? null,
-      message: `${line.channelName} ${line.timeBand}: ${discount}% discount is over the ${limit}% limit.`,
+      message: `${line.channelName} ${line.timeBand}: discount of ${discount}% is above the limit of ${limit}%.`,
     });
   }
 
   for (const check of plan.lengthChecks) {
     if (check.ok) continue;
     const decision = proposal.lengthDecisions[lengthKey(check.medium, check.seconds)];
+    const statuses: Record<LengthDecision, Flag['status']> = { adjust: 'adjusted', keep: 'acknowledged', remove: 'removed' };
     flags.push({
-      key: `length|${check.medium}|${check.seconds}`, type: 'ad_length_mismatch',
-      status: decision === 'remove' ? 'removed' : decision === 'keep' ? 'acknowledged' : 'open', blocking: !decision,
-      medium: check.medium, seconds: check.seconds,
-      message: `${check.seconds} sec is outside the ${check.medium === 'ott' ? 'OTT' : 'linear'} limit of ${check.minSeconds} to ${check.maxSeconds} sec.`,
+      key: `length|${check.medium}|${check.seconds}`, type: 'ad_length_mismatch', status: decision ? statuses[decision] : 'open', blocking: false,
+      medium: check.medium, seconds: check.seconds, nearestSeconds: check.nearestSeconds,
+      recommendation: `Plan it at ${check.nearestSeconds} sec, the nearest allowed length. The agency will need to supply that cut.`,
+      message: `${check.seconds} sec isn't allowed on ${mediumName(check.medium)} (allowed: ${check.minSeconds} to ${check.maxSeconds} sec).`,
     });
   }
 
@@ -99,54 +102,78 @@ function computeFlags(proposal: Proposal): Flag[] {
       message: `Plan total is ${plan.budget.state} the allowed range by ₹${Math.abs(plan.budget.total - (plan.budget.state === 'over' ? plan.budget.max : plan.budget.min)).toLocaleString('en-IN')}.`,
     });
   }
+  plan.notes.forEach((note, index) => flags.push({ key: `note|${index}`, type: 'budget', status: 'info', blocking: false, message: note }));
   return flags;
 }
 
+export function stepStates(proposal: Proposal): Record<Step, StepState> {
+  const { status, currentStep, flags, plan } = proposal;
+  if (status === 'accepted') return Object.fromEntries(STEPS.map((step) => [step, 'done'])) as Record<Step, StepState>;
+  const needsAttention: Record<Step, boolean> = {
+    brief: false, inventory: false,
+    pricing: flags.some((f) => f.blocking),
+    plan: flags.some((f) => f.type === 'budget' || (f.type === 'ad_length_mismatch' && f.status === 'open')) || Boolean(plan?.notes.length),
+    review: status === 'rejected',
+    salesforce: false,
+  };
+  const drafted = status !== 'awaiting_confirmation';
+  return Object.fromEntries(STEPS.map((step) => {
+    if (needsAttention[step]) return [step, 'needs_attention'];
+    if (step === currentStep) return [step, 'in_progress'];
+    if (step === 'salesforce' || step === 'review' || !drafted) return [step, 'not_started'];
+    return [step, 'done'];
+  })) as Record<Step, StepState>;
+}
+
 // Discount approvals tied to a rate that is no longer in the plan stop counting.
-function syncLog(proposal: Proposal) {
+async function syncLog(proposal: Proposal) {
   const active = new Set(proposal.flags.map((f) => f.key));
-  const rows = store.approvals().map((row) =>
+  const rows = (await store.approvals()).map((row) =>
     row.proposalId === proposal.id && row.flagType === 'discount_breach' && !active.has(row.flagKey) && row.status !== 'superseded'
       ? { ...row, status: 'superseded', updatedAt: now() } : row);
-  store.saveApprovals(rows);
+  await store.saveApprovals(rows);
 }
 
-function logDecision(proposal: Proposal, flagKey: string, flagType: ApprovalLogEntry['flagType'], flag: string, plannerDecision: string, secondApprover: string | null, status: string) {
-  const rows = store.approvals();
-  const entry: ApprovalLogEntry = { id: randomUUID(), proposalId: proposal.id, flagKey, flagType, flag, plannerDecision, secondApprover, status, updatedAt: now() };
-  const index = rows.findIndex((row) => row.proposalId === proposal.id && row.flagKey === flagKey);
+type LogFields = Pick<ApprovalLogEntry, 'flagKey' | 'flagType' | 'flag' | 'plannerDecision' | 'secondApprover' | 'status'> & Partial<Pick<ApprovalLogEntry, 'channel' | 'discountPct' | 'limitPct'>>;
+
+async function logDecision(proposal: Proposal, fields: LogFields) {
+  const rows = await store.approvals();
+  const entry: ApprovalLogEntry = { channel: null, discountPct: null, limitPct: null, ...fields, id: randomUUID(), proposalId: proposal.id, updatedAt: now() };
+  const index = rows.findIndex((row) => row.proposalId === proposal.id && row.flagKey === fields.flagKey);
   if (index >= 0) rows[index] = { ...entry, id: rows[index].id };
   else rows.push(entry);
-  store.saveApprovals(rows);
+  await store.saveApprovals(rows);
 }
 
-function commit(proposal: Proposal, action: string): Proposal {
-  proposal.flags = computeFlags(proposal);
+async function commit(proposal: Proposal, action: string): Promise<Proposal> {
+  proposal.flags = await computeFlags(proposal);
   if (proposal.plan) {
     proposal.versions.push({ version: proposal.versions.length + 1, at: now(), action, total: proposal.plan.budget.total, lineCount: proposal.plan.lines.length });
   }
-  store.saveProposal(proposal);
-  syncLog(proposal);
+  await store.saveProposal(proposal);
+  await syncLog(proposal);
   return proposal;
 }
 
-function runPlanning(proposal: Proposal) {
-  const inventory = checkInventory(proposal.brief);
+async function runPlanning(proposal: Proposal) {
+  const inventory = await checkLiveInventory(proposal.brief);
   const pricing = priceInventory(proposal.brief, inventory, proposal.rateDecisions);
   proposal.plan = buildPlan(proposal.brief, inventory, pricing, proposal.lengthDecisions);
-  proposal.inventorySummary = { freeCount: inventory.free.length, blockedCount: inventory.blocked.length, excludedChannels: inventory.excludedChannels };
+  proposal.inventorySummary = { freeCount: inventory.free.length, blockedCount: inventory.blocked.length, excludedChannels: inventory.excludedChannels, sampleData: inventory.sampleData };
+  proposal.planEdited = false;
 }
 
 export interface BriefEdits {
   agency: string; client: string; category: string; budgetTotal: number; startDate: string; endDate: string;
-  audience: string; nccs: string[]; regions: string; blockedCategory: string;
+  audience: string; nccs: string[]; regions: string; blockedCategory: string; rateInstructionType: BriefRecord['rateInstruction']['type'];
   genres: { genre: string; sharePct: number }[]; adLengths: { seconds: number; sharePct: number }[];
+  next: Extract<Step, 'inventory' | 'review' | 'plan'>;
 }
 
-// Delighter: the planner checks the parsed brief, fixes anything, and only then planning starts.
-export function confirmBrief(id: string, edits: BriefEdits): Proposal {
-  const proposal = requireProposal(id);
-  if (proposal.status !== 'awaiting_confirmation') throw new ReviewError('This brief is already confirmed.');
+// The planner checks the parsed brief, fixes anything, and only then planning starts. Saving again re-runs every later step.
+export async function confirmBrief(id: string, edits: BriefEdits): Promise<Proposal> {
+  const proposal = await requireProposal(id);
+  if (proposal.status === 'accepted' || proposal.status === 'rejected') throw new ReviewError(`This proposal is ${proposal.status} and can no longer be changed.`);
   const brief = proposal.brief;
   const { tolerancePct, taxPct, allIn, raw } = brief.budget;
   const genres = edits.genres.filter((g) => g.sharePct > 0).map((g) => {
@@ -154,6 +181,8 @@ export function confirmBrief(id: string, edits: BriefEdits): Proposal {
     const medium: Medium = g.genre === 'OTT' ? 'ott' : 'linear';
     return { raw: existing?.raw ?? g.genre, genre: g.genre, medium, sharePct: g.sharePct };
   });
+  const genreTotal = genres.reduce((sum, g) => sum + g.sharePct, 0);
+  if (genres.length && Math.abs(genreTotal - 100) > 1) throw new ReviewError(`The genre split adds up to ${genreTotal}%. It needs to add up to 100%.`);
   const updated: BriefRecord = {
     ...brief,
     agency: edits.agency?.trim() || null, client: edits.client?.trim() || null, category: edits.category?.trim() || null,
@@ -162,35 +191,64 @@ export function confirmBrief(id: string, edits: BriefEdits): Proposal {
     nccs: edits.nccs, regions: { raw: [edits.regions], states: expandRegions(edits.regions).states },
     genres, targetMedium: deriveTargetMedium(genres),
     adLengths: edits.adLengths.filter((l) => l.seconds > 0 && l.sharePct > 0).map((l) => ({ raw: `${l.seconds} sec`, seconds: l.seconds, sharePct: l.sharePct })),
+    rateInstruction: { ...brief.rateInstruction, type: edits.rateInstructionType },
     separationRule: { ...brief.separationRule, blockedCategory: edits.blockedCategory?.trim() || null },
   };
   updated.missingFields = missingFields(updated);
   if (updated.missingFields.length) throw new ReviewError(`Fill in: ${updated.missingFields.join(', ')}.`);
   if (updated.startDate! > updated.endDate!) throw new ReviewError('The start date must be before the end date.');
 
+  const firstRun = proposal.status === 'awaiting_confirmation';
   proposal.brief = updated;
   proposal.status = 'in_review';
-  runPlanning(proposal);
-  return commit(proposal, 'Plan built from confirmed brief');
+  proposal.currentStep = edits.next;
+  await runPlanning(proposal);
+  return commit(proposal, firstRun ? 'Copilot drafted the plan from the confirmed brief' : 'Plan re-run after a brief change');
 }
 
-export function decideRate(id: string, channelId: string, timeBand: TimeBand, decision: 'rate_card' | 'last_year'): Proposal {
-  const proposal = requireInReview(id);
+// Moves the planner on without changing anything the copilot worked out.
+export async function moveToStep(id: string, step: Step): Promise<Proposal> {
+  const proposal = await requireInReview(id);
+  if (!STEPS.includes(step) || step === 'salesforce') throw new ReviewError('That step cannot be opened yet.');
+  proposal.currentStep = step;
+  await store.saveProposal(proposal);
+  return proposal;
+}
+
+// Review's Edit: go back to a step and re-run the checks from there onward. The plan step keeps manual edits.
+export async function editFromStep(id: string, step: Step): Promise<Proposal> {
+  const proposal = await requireInReview(id);
+  if (!['brief', 'inventory', 'pricing', 'plan'].includes(step)) throw new ReviewError('Choose Brief, Inventory, Pricing or Plan.');
+  proposal.currentStep = step;
+  if (step === 'plan') refreshPlanChecks(proposal);
+  else await runPlanning(proposal);
+  return commit(proposal, `Planner went back to ${step}, checks re-run`);
+}
+
+async function setRate(proposal: Proposal, channelId: string, timeBand: TimeBand, decision: RateChoice, rate?: number) {
   const key = rateKey(channelId, timeBand);
-  const option = priceInventory(proposal.brief, checkInventory(proposal.brief), {}).options.find((o) => o.channelId === channelId && o.timeBand === timeBand);
-  if (!option?.hasConflict) throw new ReviewError('There is no rate conflict to decide here.');
-  proposal.rateDecisions[key] = decision;
-  const rate = decision === 'last_year' ? option.lastYearRate! : option.cardRate;
-  for (const line of proposal.plan!.lines) {
-    if (line.channelId === channelId && line.timeBand === timeBand) {
-      line.rate = rate;
-      line.rateSource = decision;
-      line.amount = lineAmount(line);
-    }
+  const inventory = await checkLiveInventory(proposal.brief);
+  const find = () => priceInventory(proposal.brief, inventory, proposal.rateDecisions).options.find((o) => o.channelId === channelId && o.timeBand === timeBand);
+  const before = find();
+  if (!before) throw new ReviewError('That channel and time band have no free inventory for this brief.');
+  if (decision === 'manual' && !(Number(rate) > 0)) throw new ReviewError('Enter a rate above zero.');
+  if (decision === 'last_year' && before.lastYearRate === null) throw new ReviewError('There is no last year rate for this channel.');
+  proposal.rateDecisions[key] = decision === 'manual' ? { choice: decision, rate: Number(rate) } : { choice: decision };
+  const after = find()!;
+  if (before.hasConflict) {
+    await logDecision(proposal, {
+      flagKey: `rate|${key}`, flagType: 'rate_conflict', flag: `${before.channelName} ${timeBand}`, channel: before.channelName,
+      plannerDecision: `Use ${formatRate(after.chosenRate, after.medium)}`, secondApprover: null, status: 'decided',
+    });
   }
-  refreshPlanChecks(proposal);
-  logDecision(proposal, `rate|${key}`, 'rate_conflict', `${option.channelName} ${timeBand}`, decision === 'last_year' ? "Use last year's rate" : 'Use rate card', null, 'decided');
-  return commit(proposal, `Rate decision: ${option.channelName} ${timeBand}`);
+  return after.chosenRate !== before.chosenRate;
+}
+
+// A confirmed suggestion changes no numbers, so manual plan edits survive. A different rate re-runs the plan to stay on budget.
+export async function decideRate(id: string, channelId: string, timeBand: TimeBand, decision: RateChoice, rate?: number): Promise<Proposal> {
+  const proposal = await requireInReview(id);
+  if (await setRate(proposal, channelId, timeBand, decision, rate)) await runPlanning(proposal);
+  return commit(proposal, `Rate decision: ${channelId} ${timeBand}`);
 }
 
 function refreshPlanChecks(proposal: Proposal) {
@@ -199,51 +257,77 @@ function refreshPlanChecks(proposal: Proposal) {
   plan.lengthChecks = checkAdLengths(proposal.brief, plan.lines);
 }
 
-export function plannerDiscountDecision(id: string, flagKey: string, decision: 'approved' | 'refused', secondApproverId: string | null): Proposal {
-  const proposal = requireInReview(id);
-  const flag = proposal.flags.find((f) => f.key === flagKey && f.type === 'discount_breach');
-  if (!flag) throw new ReviewError('This discount flag no longer applies.');
+// The planner approves and picks the second approver in one step. One or many breaches can go to the same person.
+export async function plannerDiscountApproval(id: string, flagKeys: string[], secondApproverId: string): Promise<Proposal> {
+  const proposal = await requireInReview(id);
   const approver = mock.approvers.find((a) => a.id === secondApproverId);
-  if (decision === 'approved' && !approver) throw new ReviewError('Pick a second approver.');
-  proposal.discountApprovals[flagKey] = { plannerDecision: decision, secondApproverId: approver?.id ?? null, secondDecision: null };
-  logDecision(proposal, flagKey, 'discount_breach', flag.message, decision, approver?.name ?? null, decision === 'approved' ? 'pending_second_approver' : 'refused');
-  return commit(proposal, 'Planner discount decision');
+  if (!approver) throw new ReviewError('Choose a second approver.');
+  for (const flagKey of flagKeys) {
+    const flag = proposal.flags.find((f) => f.key === flagKey && f.type === 'discount_breach');
+    if (!flag) throw new ReviewError('This discount flag no longer applies.');
+    proposal.discountApprovals[flagKey] = { plannerDecision: 'approved', secondApproverId: approver.id, secondDecision: null };
+    await logDecision(proposal, {
+      flagKey, flagType: 'discount_breach', flag: flag.message, channel: `${flag.channelName} ${flag.timeBand}`, discountPct: flag.discountPct!, limitPct: flag.limitPct!,
+      plannerDecision: 'Approved', secondApprover: approver.name, status: 'pending_second_approver',
+    });
+  }
+  return commit(proposal, 'Planner approved a discount and sent it for second approval');
 }
 
-export function secondApproverDecision(id: string, flagKey: string, approverId: string, decision: 'approved' | 'refused'): Proposal {
-  const proposal = requireInReview(id);
+// Simulated for the MVP: the Approvals screen acts as the person the planner picked.
+export async function secondApproverDecision(id: string, flagKey: string, decision: 'approved' | 'rejected'): Promise<Proposal> {
+  const proposal = await requireInReview(id);
   const flag = proposal.flags.find((f) => f.key === flagKey && f.type === 'discount_breach');
   const approval = proposal.discountApprovals[flagKey];
   if (!flag || !approval || flag.status !== 'pending_second_approver') throw new ReviewError('This approval is not waiting on a second approver.');
-  if (approval.secondApproverId !== approverId) throw new ReviewError('Only the approver the planner picked can decide this.');
   approval.secondDecision = decision;
-  const approver = mock.approvers.find((a) => a.id === approverId)!;
-  logDecision(proposal, flagKey, 'discount_breach', flag.message, 'approved', approver.name, decision);
+  const approver = mock.approvers.find((a) => a.id === approval.secondApproverId)!;
+  await logDecision(proposal, {
+    flagKey, flagType: 'discount_breach', flag: flag.message, channel: `${flag.channelName} ${flag.timeBand}`, discountPct: flag.discountPct!, limitPct: flag.limitPct!,
+    plannerDecision: 'Approved', secondApprover: approver.name, status: decision,
+  });
   return commit(proposal, `Second approver ${decision}`);
 }
 
-export function decideLength(id: string, medium: Medium, seconds: number, decision: 'keep' | 'remove'): Proposal {
-  const proposal = requireInReview(id);
-  const plan = proposal.plan!;
+async function setLength(proposal: Proposal, medium: Medium, seconds: number, decision: LengthDecision) {
   const key = lengthKey(medium, seconds);
+  const changesPlan = (proposal.lengthDecisions[key] ?? 'adjust') !== decision;
   proposal.lengthDecisions[key] = decision;
-  if (decision === 'remove') plan.lines = plan.lines.filter((line) => !(line.medium === medium && line.adLength === seconds));
-  refreshPlanChecks(proposal);
-  logDecision(proposal, `length|${medium}|${seconds}`, 'ad_length_mismatch', `${medium} ${seconds} sec`, decision === 'remove' ? 'Removed lines' : 'Kept, agency to supply a compliant ad', null, 'decided');
-  return commit(proposal, `Ad length decision: ${medium} ${seconds} sec`);
+  await logDecision(proposal, {
+    flagKey: `length|${medium}|${seconds}`, flagType: 'ad_length_mismatch', flag: `${mediumName(medium)} ${seconds} sec`,
+    plannerDecision: { adjust: 'Moved to the nearest allowed length', keep: 'Kept as the brief asked', remove: 'Removed from the plan' }[decision], secondApprover: null, status: 'decided',
+  });
+  return changesPlan;
 }
 
-export interface PlanEdits {
-  lines?: { id: string; units?: number; rate?: number; remove?: boolean }[];
-  add?: { channelId: string; timeBand: TimeBand; adLength: number; units: number }[];
+export async function decideLength(id: string, medium: Medium, seconds: number, decision: LengthDecision): Promise<Proposal> {
+  const proposal = await requireInReview(id);
+  if (await setLength(proposal, medium, seconds, decision)) await runPlanning(proposal);
+  return commit(proposal, `Ad length decision: ${mediumName(medium)} ${seconds} sec`);
 }
 
-export function editPlan(id: string, edits: PlanEdits): Proposal {
-  const proposal = requireInReview(id);
+// One click for every open suggestion. It is still the planner's decision, and it is logged as theirs.
+export async function acceptSuggestions(id: string): Promise<Proposal> {
+  const proposal = await requireInReview(id);
+  const pricing = priceInventory(proposal.brief, await checkLiveInventory(proposal.brief), proposal.rateDecisions);
+  let changed = false;
+  for (const flag of proposal.flags.filter((f) => f.status === 'open')) {
+    if (flag.type === 'rate_conflict') {
+      const option = pricing.options.find((o) => o.channelId === flag.channelId && o.timeBand === flag.timeBand)!;
+      changed = await setRate(proposal, option.channelId, option.timeBand, option.recommendation!.choice) || changed;
+    }
+    if (flag.type === 'ad_length_mismatch') changed = await setLength(proposal, flag.medium!, flag.seconds!, 'adjust') || changed;
+  }
+  if (changed) await runPlanning(proposal);
+  return commit(proposal, 'Planner accepted the copilot suggestions');
+}
+
+export interface PlanEdits { lines?: { id: string; units?: number; remove?: boolean }[] }
+
+export async function editPlan(id: string, edits: PlanEdits): Promise<Proposal> {
+  const proposal = await requireInReview(id);
   const plan = proposal.plan!;
   const lines: PlanLine[] = structuredClone(plan.lines);
-  const inventory = checkInventory(proposal.brief);
-  const pricing = priceInventory(proposal.brief, inventory, proposal.rateDecisions);
 
   for (const edit of edits.lines ?? []) {
     const index = lines.findIndex((line) => line.id === edit.id);
@@ -257,64 +341,62 @@ export function editPlan(id: string, edits: PlanEdits): Proposal {
       if (!Number.isInteger(edit.units) || edit.units <= 0) throw new ReviewError('Spots and impressions must be whole numbers above zero.');
       line.units = edit.units;
     }
-    if (edit.rate !== undefined && edit.rate !== line.rate) {
-      if (!(edit.rate > 0)) throw new ReviewError('A rate must be above zero.');
-      line.rate = edit.rate;
-      line.rateSource = 'manual';
-      proposal.rateDecisions[rateKey(line.channelId, line.timeBand)] = 'manual';
-    }
     line.amount = lineAmount(line);
   }
-  for (const add of edits.add ?? []) {
-    const option = pricing.options.find((o) => o.channelId === add.channelId && o.timeBand === add.timeBand);
-    if (!option) throw new ReviewError('That channel and time band have no free inventory for this brief.');
-    if (!Number.isInteger(add.units) || add.units <= 0 || !(add.adLength > 0)) throw new ReviewError('Enter a valid ad length and quantity.');
-    lines.push(newLine(option, add.adLength, add.units));
-  }
 
-  const shortfall = assignSlots(lines, inventory);
+  const shortfall = assignSlots(lines, await checkLiveInventory(proposal.brief));
   if (shortfall) throw new ReviewError(shortfall);
   plan.lines = lines;
+  proposal.planEdited = true;
   refreshPlanChecks(proposal);
   return commit(proposal, 'Planner edited the plan');
 }
 
-export function rebuild(id: string): Proposal {
-  const proposal = requireInReview(id);
-  // A rebuild drops manual rates, so any conflict settled by one reopens for a fresh decision.
-  for (const [key, choice] of Object.entries(proposal.rateDecisions)) if (choice === 'manual') delete proposal.rateDecisions[key];
-  runPlanning(proposal);
-  return commit(proposal, 'Plan rebuilt using current rate decisions');
+export async function rebuild(id: string): Promise<Proposal> {
+  const proposal = await requireInReview(id);
+  await runPlanning(proposal);
+  return commit(proposal, 'Plan rebuilt to fit the budget');
 }
 
-export function acceptProposal(id: string): Proposal {
-  const proposal = requireInReview(id);
+export async function acceptProposal(id: string): Promise<Proposal> {
+  const proposal = await requireInReview(id);
   const blockers = proposal.flags.filter((f) => f.blocking);
   if (blockers.length) throw new ReviewError(`Resolve ${blockers.length} open flag(s) first.`);
   if (!proposal.plan?.lines.length) throw new ReviewError('The plan has no lines to accept.');
   proposal.status = 'accepted';
-  proposal.salesforceRecordId = writeToSalesforce(proposal).id;
-  store.saveProposal(proposal);
+  proposal.currentStep = 'salesforce';
+  proposal.salesforceRecordId = (await writeToSalesforce(proposal)).id;
+  await store.saveProposal(proposal);
   return proposal;
 }
 
-export function rejectProposal(id: string, reason: string): Proposal {
-  const proposal = requireInReview(id);
+export async function rejectProposal(id: string, reason: string): Promise<Proposal> {
+  const proposal = await requireInReview(id);
   if (!reason?.trim()) throw new ReviewError('Give a reason for rejecting.');
   proposal.status = 'rejected';
   proposal.rejectionReason = reason.trim();
-  store.saveProposal(proposal);
+  proposal.currentStep = 'review';
+  await store.saveProposal(proposal);
+  // A rejected proposal has nothing left to approve, so its pending approvals drop off the Approvals screen.
+  await store.saveApprovals((await store.approvals()).map((row) =>
+    row.proposalId === id && row.status === 'pending_second_approver' ? { ...row, status: 'superseded', updatedAt: now() } : row));
   return proposal;
 }
 
 // Lets the planner start again from the same brief after a rejection.
-export function replanFromRejected(id: string): Proposal {
-  const old = requireProposal(id);
+export async function replanFromRejected(id: string): Promise<Proposal> {
+  const old = await requireProposal(id);
   if (old.status !== 'rejected') throw new ReviewError('Only a rejected proposal can be replanned.');
   return createProposal(old.brief);
 }
 
-export function pricingFor(proposal: Proposal) {
+export async function pricingFor(proposal: Proposal) {
   if (proposal.status === 'awaiting_confirmation') return null;
-  return priceInventory(proposal.brief, checkInventory(proposal.brief), proposal.rateDecisions);
+  return priceInventory(proposal.brief, await checkLiveInventory(proposal.brief), proposal.rateDecisions);
+}
+
+// Preselects the approver the planner last picked. They can still choose anyone.
+export async function suggestedApproverId() {
+  const lastName = (await store.approvals()).filter((row) => row.flagType === 'discount_breach' && row.secondApprover).at(-1)?.secondApprover;
+  return mock.approvers.find((a) => a.name === lastName)?.id ?? null;
 }

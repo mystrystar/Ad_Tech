@@ -1,29 +1,19 @@
 // M1: any brief format -> one standard BriefRecord, with vague terms resolved through M0.
 import type { BriefRecord, RawBrief, Resolution, SourceFormat, TargetMedium } from '../../types';
-import { budgetRules, expandRegions, resolveGenres, resolveLengths, term } from '../m0-knowledge';
-import { extractWithAgent } from './agent';
+import { budgetRules, expandRegions, regionMentions, resolveGenres, resolveLengths, term } from '../m0-knowledge';
 import { toText } from './parsers';
 
 export async function intakeBrief(format: SourceFormat, input: Buffer): Promise<BriefRecord> {
   const text = await toText(format, input);
-  let raw: RawBrief;
-  let parsedBy: BriefRecord['parsedBy'] = 'agent';
-  let parserNote: string | null = null;
-  try {
-    raw = await extractWithAgent(text);
-  } catch (error) {
-    raw = extractWithRules(text);
-    parsedBy = 'fallback_rules';
-    parserNote = `The AI agent was unavailable (${(error as Error).message}), so basic text rules read this brief. Check every field.`;
-  }
-  return resolveBrief(raw, { sourceFormat: format, parsedBy, parserNote, rawText: text });
+  return resolveBrief(extractWithRules(text), { sourceFormat: format, rawText: text });
 }
 
-// Used only when the agent call fails, so a brief is never lost. Handles plainly worded briefs.
+// Deterministic extraction: every field comes from the supplied brief or stays blank.
 function extractWithRules(text: string): RawBrief {
   const find = (pattern: RegExp) => text.match(pattern)?.[1]?.trim() ?? null;
   const sentence = (pattern: RegExp) => text.split(/[.\n]/).find((line) => pattern.test(line))?.trim() ?? null;
-  const dates = text.match(/(\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{4})?)\s+(?:to|-|–)\s+(\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{4})?)/);
+  const datePart = '(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?|\\d{1,2}\\s+[A-Za-z]{3,9}(?:\\s+\\d{4})?|[A-Za-z]{3,9}\\s+\\d{1,2}(?:,?\\s+\\d{4})?)';
+  const dates = text.match(new RegExp(`(${datePart})\\s+(?:to|–|—|-)\\s+(${datePart})`, 'i'));
   return {
     agency: find(/^\s*agency\s*:\s*(.+)$/im),
     client: find(/^\s*client\s*:\s*(.+)$/im),
@@ -33,7 +23,7 @@ function extractWithRules(text: string): RawBrief {
     endDateText: dates?.[2] ?? null,
     audience: find(/\b((?:women|men|adults)\s*\d{2}\s*-\s*\d{2})/i),
     nccsText: find(/\b(NCCS\s*[A-E]+)\b/i),
-    regionTexts: expandRegions(text).states.length ? [sentence(/hindi belt|maharashtra|pradesh|delhi/i) ?? ''] : [],
+    regionTexts: regionMentions(text),
     genrePhrases: [...text.matchAll(/\b(?:strong\s+|some\s+)?(?:gec|sports?|digital|ott|streaming)\b/gi)].map((m) => m[0]),
     adLengthPhrases: [...text.matchAll(/\b(?:mostly\s+|a\s+few\s+)?\d{1,3}\s*(?:sec(?:ond)?s?|s)\b/gi)].map((m) => m[0]),
     rateInstructionText: sentence(/\brates?\b/i),
@@ -44,11 +34,24 @@ function extractWithRules(text: string): RawBrief {
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
 function parseDate(text: string | null): { iso: string | null; yearAssumed: boolean } {
-  const match = text?.match(/(\d{1,2})\s*([A-Za-z]{3})[a-z]*(?:[\s,]+(\d{4}))?/);
-  const month = match ? MONTHS.indexOf(match[2].toLowerCase()) : -1;
-  if (!match || month < 0) return { iso: null, yearAssumed: false };
-  const year = match[3] ?? String(new Date().getFullYear());
-  return { iso: `${year}-${String(month + 1).padStart(2, '0')}-${match[1].padStart(2, '0')}`, yearAssumed: !match[3] };
+  if (!text) return { iso: null, yearAssumed: false };
+  const value = text.trim();
+  const iso = value.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  const numeric = value.match(/^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?$/);
+  const dayMonth = value.match(/^(\d{1,2})\s+([A-Za-z]{3,9})(?:[\s,]+(\d{4}))?$/);
+  const monthDay = value.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?$/);
+  let year: number; let month: number; let day: number; let yearAssumed: boolean;
+  if (iso) { year = Number(iso[1]); month = Number(iso[2]); day = Number(iso[3]); yearAssumed = false; }
+  else if (numeric) { day = Number(numeric[1]); month = Number(numeric[2]); year = numeric[3] ? Number(numeric[3]) : new Date().getFullYear(); if (year < 100) year += year < 50 ? 2000 : 1900; yearAssumed = !numeric[3]; }
+  else {
+    const parts = dayMonth ? [dayMonth[1], dayMonth[2], dayMonth[3]] : monthDay ? [monthDay[2], monthDay[1], monthDay[3]] : null;
+    if (!parts) return { iso: null, yearAssumed: false };
+    day = Number(parts[0]); month = MONTHS.findIndex((name) => name === parts[1].slice(0, 3).toLowerCase()) + 1;
+    year = parts[2] ? Number(parts[2]) : new Date().getFullYear(); yearAssumed = !parts[2];
+  }
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (month < 1 || month > 12 || date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return { iso: null, yearAssumed };
+  return { iso: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`, yearAssumed };
 }
 
 function parseAmount(text: string | null): number | null {
@@ -88,7 +91,7 @@ export function missingFields(brief: Omit<BriefRecord, 'missingFields'>): string
   return missing;
 }
 
-// The agent sometimes returns the whole clause ("Women 25-44, NCCS AB, ..."), so keep only the audience group.
+// Keep only the demographic group when the source sentence also contains NCCS and regions.
 function normalizeAudience(text: string | null): string | null {
   const match = text?.match(/\b(women|men|adults)\s*(\d{2})\s*(?:-|–|to)\s*(\d{2})/i);
   if (!match) return text?.trim() || null;
@@ -98,33 +101,33 @@ function normalizeAudience(text: string | null): string | null {
 const singular = (word: string) => word.replace(/s$/i, '');
 const title = (word: string) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
 
-function resolveBrief(raw: RawBrief, source: Pick<BriefRecord, 'sourceFormat' | 'parsedBy' | 'parserNote' | 'rawText'>): BriefRecord {
+function resolveBrief(raw: RawBrief, source: Pick<BriefRecord, 'sourceFormat' | 'rawText'>): BriefRecord {
   const resolutions: Resolution[] = [];
   const budgetText = raw.budgetText;
   const rules = budgetRules(budgetText ?? '');
-  if (rules.around) resolutions.push(term('around'));
-  if (rules.allIn) resolutions.push(term('all in'));
+  if (rules.around) resolutions.push(term('around', 'budget'));
+  if (rules.allIn) resolutions.push(term('all in', 'budget'));
 
   const start = parseDate(raw.startDateText);
   const end = parseDate(raw.endDateText);
-  if (start.yearAssumed || end.yearAssumed) resolutions.push({ term: 'dates with no year', meaning: 'A date with no year uses the current year' });
+  if (start.yearAssumed || end.yearAssumed) resolutions.push({ term: 'dates with no year', field: 'dates', meaning: 'A date with no year uses the current year' });
 
   const nccs = [...(raw.nccsText?.replace(/nccs/i, '').toUpperCase().match(/[A-E]/g) ?? [])];
-  if (nccs.length) resolutions.push(term('nccs'));
+  if (nccs.length) resolutions.push(term('nccs', 'nccs'));
 
   const regionText = raw.regionTexts.join(' + ');
   const regions = expandRegions(regionText);
-  regions.groups.forEach((group) => resolutions.push(term(group)));
+  regions.groups.forEach((group) => resolutions.push(term(group, 'regions')));
 
   const genres = resolveGenres(raw.genrePhrases);
   genres.forEach((g) => {
-    if (g.genre === 'GEC') resolutions.push(term('gec'));
-    if (g.genre === 'OTT') resolutions.push(term('digital'));
-    resolutions.push({ term: g.raw, meaning: `${g.sharePct}% of media budget goes to ${g.genre}` });
+    if (g.genre === 'GEC') resolutions.push(term('gec', 'genres'));
+    if (g.genre === 'OTT') resolutions.push(term('digital', 'genres'));
+    resolutions.push({ term: g.raw, field: 'genres', meaning: `${g.sharePct}% of media budget goes to ${g.genre}` });
   });
 
   const adLengths = resolveLengths(raw.adLengthPhrases);
-  adLengths.forEach((l) => resolutions.push({ term: l.raw, meaning: `${l.sharePct}% of spots or impressions at ${l.seconds} sec` }));
+  adLengths.forEach((l) => resolutions.push({ term: l.raw, field: 'adLengths', meaning: `${l.sharePct}% of spots or impressions at ${l.seconds} sec` }));
 
   const rateRaw = raw.rateInstructionText;
   const blocked = raw.separationRuleText?.match(/competing\s+(\w+)/i)?.[1] ?? null;

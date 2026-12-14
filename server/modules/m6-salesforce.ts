@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { store } from '../data';
 import type { Proposal, SalesforceRecord } from '../types';
 
-export function writeToSalesforce(proposal: Proposal): SalesforceRecord {
+export async function writeToSalesforce(proposal: Proposal): Promise<SalesforceRecord> {
   if (proposal.status !== 'accepted' || !proposal.plan) throw new Error('Only an accepted proposal can be written to Salesforce.');
   const { brief, plan } = proposal;
   const record: SalesforceRecord = {
@@ -17,6 +17,6 @@ export function writeToSalesforce(proposal: Proposal): SalesforceRecord {
       units: line.units, rate: line.rate, rateUnit: line.rateUnit, amount: line.amount,
     })),
   };
-  store.saveSalesforce([...store.salesforce(), record]);
+  await store.saveSalesforce([...(await store.salesforce()), record]);
   return record;
 }

@@ -1,10 +1,17 @@
 // M4: PricingRecord -> PlanRecord. Splits budget by genre, favours reach per rupee, checks ad lengths per medium.
+// A length the medium does not allow is planned at the nearest allowed length unless the planner says otherwise.
 import { randomUUID } from 'node:crypto';
 import { mock } from '../data';
-import type { BriefRecord, BudgetStatus, GenreRequest, InventoryRecord, LengthCheck, Medium, PlanLine, PlanRecord, PriceOption, PricingRecord } from '../types';
+import type { BriefRecord, BudgetStatus, GenreRequest, InventoryRecord, InventoryRow, LengthCheck, LengthDecision, Medium, PlanLine, PlanRecord, PriceOption, PricingRecord } from '../types';
 import { reachFactor } from './m0-knowledge';
 
 export const lengthKey = (medium: Medium, seconds: number) => `${medium}|${seconds}`;
+
+const lengthRule = (medium: Medium) => mock.allowedLengths.find((a) => a.medium === medium)!;
+const nearestAllowed = (medium: Medium, seconds: number) => {
+  const rule = lengthRule(medium);
+  return Math.min(rule.maxSeconds, Math.max(rule.minSeconds, seconds));
+};
 
 export function lineAmount(line: Pick<PlanLine, 'medium' | 'units' | 'rate' | 'adLength'>) {
   return Math.round(line.medium === 'ott' ? line.units * line.rate : line.units * (line.adLength / 10) * line.rate);
@@ -24,9 +31,16 @@ export function checkAdLengths(brief: BriefRecord, lines: PlanLine[]): LengthChe
   }
   for (const line of lines) pairs.set(lengthKey(line.medium, line.adLength), { medium: line.medium, seconds: line.adLength });
   return [...pairs.values()].map(({ medium, seconds }) => {
-    const rule = mock.allowedLengths.find((a) => a.medium === medium)!;
-    return { medium, seconds, minSeconds: rule.minSeconds, maxSeconds: rule.maxSeconds, ok: seconds >= rule.minSeconds && seconds <= rule.maxSeconds };
+    const rule = lengthRule(medium);
+    return { medium, seconds, minSeconds: rule.minSeconds, maxSeconds: rule.maxSeconds, ok: seconds >= rule.minSeconds && seconds <= rule.maxSeconds, nearestSeconds: nearestAllowed(medium, seconds) };
   }).sort((a, b) => a.medium.localeCompare(b.medium) || b.seconds - a.seconds);
+}
+
+function setSlots(line: PlanLine, rows: InventoryRow[]) {
+  const dates = rows.map((row) => row.date).sort();
+  line.slotIds = rows.map((row) => row.id);
+  line.startDate = dates[0] ?? null;
+  line.endDate = dates[dates.length - 1] ?? null;
 }
 
 // Assigns real inventory rows to lines, spread evenly across dates. Each linear break takes one spot from this brief.
@@ -38,23 +52,27 @@ export function assignSlots(lines: PlanLine[], inventory: InventoryRecord): stri
     const rows = inventory.free.filter((row) => row.channelId === line.channelId && row.timeBand === line.timeBand);
     if (line.medium === 'ott') {
       let remaining = line.units;
-      line.slotIds = [];
-      for (const row of rows) {
-        if (remaining <= 0) break;
+      const picked = new Set<InventoryRow>();
+      const take = (row: InventoryRow, wanted: number) => {
         const available = impressionsLeft.get(row.id) ?? row.impressionsAvailable ?? 0;
-        if (available <= 0) continue;
-        const taken = Math.min(available, remaining);
+        const taken = Math.min(available, wanted, remaining);
+        if (taken <= 0) return;
         impressionsLeft.set(row.id, available - taken);
-        line.slotIds.push(row.id);
+        picked.add(row);
         remaining -= taken;
-      }
+      };
+      // Spread across the dates first, then fill whatever a full row could not take.
+      rows.forEach((row, index) => take(row, Math.ceil(remaining / (rows.length - index))));
+      rows.forEach((row) => take(row, remaining));
       if (remaining > 0) return `${line.channelName} ${line.timeBand} does not have enough free impressions for this plan.`;
+      setSlots(line, [...picked]);
       continue;
     }
     const candidates = rows.filter((row) => !used.has(row.id) && (row.secondsAvailable ?? 0) >= line.adLength);
     if (candidates.length < line.units) return `${line.channelName} ${line.timeBand} has ${candidates.length} free breaks left for ${line.adLength} sec, and this line needs ${line.units}.`;
-    line.slotIds = Array.from({ length: line.units }, (_, i) => candidates[Math.floor((i * candidates.length) / line.units)].id);
-    line.slotIds.forEach((id) => used.add(id));
+    const picked = Array.from({ length: line.units }, (_, i) => candidates[Math.floor((i * candidates.length) / line.units)]);
+    setSlots(line, picked);
+    picked.forEach((row) => used.add(row.id));
   }
   return null;
 }
@@ -63,7 +81,7 @@ export function newLine(option: PriceOption, adLength: number, units: number): P
   const line: PlanLine = {
     id: randomUUID(), channelId: option.channelId, channelName: option.channelName, genre: option.genre, medium: option.medium,
     timeBand: option.timeBand, adLength, unitType: option.medium === 'ott' ? 'impressions' : 'spots', units,
-    rateUnit: option.rateUnit, cardRate: option.cardRate, rate: option.chosenRate, rateSource: option.rateSource, amount: 0, slotIds: [],
+    rateUnit: option.rateUnit, cardRate: option.cardRate, rate: option.chosenRate, rateSource: option.rateSource, amount: 0, slotIds: [], startDate: null, endDate: null, adjustedFrom: [],
   };
   line.amount = lineAmount(line);
   return line;
@@ -140,25 +158,57 @@ function planOtt(genreBudget: number, options: PriceOption[], lengths: { seconds
   return lines;
 }
 
-function planGenre(genre: GenreRequest, brief: BriefRecord, pricing: PricingRecord, inventory: InventoryRecord, lengthDecisions: Record<string, 'keep' | 'remove'>): { lines: PlanLine[]; note?: string } {
+// Applies the length rules for one medium. Lengths moved to the same allowed length are merged.
+function plannedLengths(brief: BriefRecord, medium: Medium, decisions: Record<string, LengthDecision>) {
+  const merged = new Map<number, { seconds: number; sharePct: number; from: number[] }>();
+  for (const length of brief.adLengths) {
+    const nearest = nearestAllowed(medium, length.seconds);
+    const decision = nearest === length.seconds ? 'keep' : decisions[lengthKey(medium, length.seconds)] ?? 'adjust';
+    if (decision === 'remove') continue;
+    const seconds = decision === 'adjust' ? nearest : length.seconds;
+    const entry = merged.get(seconds) ?? { seconds, sharePct: 0, from: [] };
+    entry.sharePct += length.sharePct;
+    if (seconds !== length.seconds) entry.from.push(length.seconds);
+    merged.set(seconds, entry);
+  }
+  return [...merged.values()];
+}
+
+function planGenre(genre: GenreRequest, genreBudget: number, brief: BriefRecord, pricing: PricingRecord, inventory: InventoryRecord, lengthDecisions: Record<string, LengthDecision>): { lines: PlanLine[]; note?: string } {
   const options = pricing.options.filter((o) => o.genre === genre.genre);
-  const genreBudget = (brief.budget.mediaBudget! * genre.sharePct) / 100;
-  const lengths = brief.adLengths.filter((l) => lengthDecisions[lengthKey(genre.medium, l.seconds)] !== 'remove');
+  const lengths = plannedLengths(brief, genre.medium, lengthDecisions);
   if (!options.length) return { lines: [], note: `No free ${genre.genre} inventory was found for this brief.` };
   if (!lengths.length) return { lines: [], note: `All ${genre.genre} ad lengths were removed by the planner, so its budget is unspent.` };
   const totalShare = lengths.reduce((sum, l) => sum + l.sharePct, 0);
   const shares = lengths.map((l) => ({ seconds: l.seconds, sharePct: (l.sharePct / totalShare) * 100 }));
-  return { lines: genre.medium === 'ott' ? planOtt(genreBudget, options, shares) : planLinear(genreBudget, options, shares, inventory) };
+  const lines = genre.medium === 'ott' ? planOtt(genreBudget, options, shares) : planLinear(genreBudget, options, shares, inventory);
+  lines.forEach((line) => { line.adjustedFrom = lengths.find((l) => l.seconds === line.adLength)?.from ?? []; });
+  return { lines };
 }
 
-export function buildPlan(brief: BriefRecord, inventory: InventoryRecord, pricing: PricingRecord, lengthDecisions: Record<string, 'keep' | 'remove'>): PlanRecord {
-  const lines: PlanLine[] = [];
+export function buildPlan(brief: BriefRecord, inventory: InventoryRecord, pricing: PricingRecord, lengthDecisions: Record<string, LengthDecision>): PlanRecord {
+  const budgets = new Map(brief.genres.map((g) => [g.genre, (brief.budget.mediaBudget! * g.sharePct) / 100]));
+  const planAll = () => brief.genres.map((genre) => ({ genre, ...planGenre(genre, budgets.get(genre.genre)!, brief, pricing, inventory, lengthDecisions) }));
+  const spent = (result: { lines: PlanLine[] }) => result.lines.reduce((sum, line) => sum + line.amount, 0);
+  let results = planAll();
   const notes: string[] = [];
-  for (const genre of brief.genres) {
-    const result = planGenre(genre, brief, pricing, inventory, lengthDecisions);
-    lines.push(...result.lines);
-    if (result.note) notes.push(result.note);
+
+  // A genre can run out of clear breaks. If that drops the plan below the allowed range, its unspent money moves to genres with room.
+  if (results.reduce((sum, r) => sum + spent(r), 0) < brief.budget.min!) {
+    const isShort = (r: (typeof results)[number]) => budgets.get(r.genre.genre)! - spent(r) > budgets.get(r.genre.genre)! * 0.01;
+    const short = results.filter(isShort);
+    const roomy = results.filter((r) => !isShort(r));
+    const unplaced = short.reduce((sum, r) => sum + budgets.get(r.genre.genre)! - spent(r), 0);
+    if (roomy.length) {
+      const roomyShare = roomy.reduce((sum, r) => sum + r.genre.sharePct, 0);
+      roomy.forEach((r) => budgets.set(r.genre.genre, budgets.get(r.genre.genre)! + (unplaced * r.genre.sharePct) / roomyShare));
+      results = planAll();
+      notes.push(`${short.map((r) => r.genre.genre).join(', ')} ran out of clear breaks at these rates, so ₹${Math.round(unplaced).toLocaleString('en-IN')} moved to ${roomy.map((r) => r.genre.genre).join(', ')} to stay in budget.`);
+    }
   }
+
+  const lines = results.flatMap((r) => r.lines);
+  results.forEach((r) => { if (r.note) notes.push(r.note); });
   const shortfall = assignSlots(lines, inventory);
   if (shortfall) notes.push(shortfall);
   return { lines, budget: budgetStatus(brief, lines), lengthChecks: checkAdLengths(brief, lines), notes };

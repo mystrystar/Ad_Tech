@@ -1,11 +1,11 @@
 // M0: mock knowledge base lookups. Every vague term in a brief resolves through here.
 import { mock } from '../data';
-import type { GenreRequest, LengthRequest, Medium, Resolution } from '../types';
+import type { BriefField, GenreRequest, LengthRequest, Medium, Resolution } from '../types';
 
 const kb = mock.knowledgeBase;
 
-export function term(name: string): Resolution {
-  return { term: name, meaning: kb.terms[name]?.meaning ?? 'Not defined in the knowledge base' };
+export function term(name: string, field: BriefField): Resolution {
+  return { term: name, field, meaning: kb.terms[name]?.meaning ?? 'Not defined in the knowledge base' };
 }
 
 export function budgetRules(text: string) {
@@ -31,6 +31,12 @@ export function expandRegions(text: string) {
   }
   for (const state of kb.states) if (lower.includes(state.toLowerCase())) states.add(state);
   return { states: [...states], groups };
+}
+
+// The region names a brief actually uses, in the brief's own wording: "Hindi belt", "Maharashtra".
+export function regionMentions(text: string) {
+  const names = [...Object.keys(kb.regionGroups), ...kb.states].join('|');
+  return [...text.matchAll(new RegExp(`\\b(${names})\\b`, 'gi'))].map((match) => match[1]);
 }
 
 const mediumFor = (genre: string): Medium => (genre === 'OTT' ? 'ott' : 'linear');
